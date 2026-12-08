@@ -7,7 +7,15 @@ as JSON from the `aerospace` CLI). No dependencies, one `main.swift`, AeroSpace 
 
 - `Workspaces go` jumps to the picked workspace (`aerospace workspace N`).
 - `Workspaces send` moves the focused window there and stays put (`aerospace move-node-to-workspace --window-id ID N`).
-- `Workspaces --dump` prints the parsed model; `--snapshot out.png [send] [type=17]` renders the panel to a PNG.
+- `Workspaces rename` renames the current workspace. AeroSpace cannot rename in place, so this moves every
+  window of the focused workspace to the new name (`move-node-to-workspace --window-id ID -- NAME`), switches
+  there and refocuses the window you were on; the old workspace disappears once empty. The field starts with
+  the current name selected; Enter applies, Esc cancels. Input is trimmed; empty or unchanged input does
+  nothing; an existing name (any case) or `next`/`prev`/`focused` is refused with an inline message, never merged.
+- `Workspaces --dump` prints the parsed model; `--snapshot out.png [send|rename] [type=17] [enter] [fake=name]`
+  renders the panel to a PNG (`enter` only shows the rename validation, `fake=` adds a test workspace).
+
+Workspaces are sorted numbers first (numerically), then names (alphabetically). Search also matches names.
 
 ## Keys
 
@@ -28,6 +36,8 @@ as JSON from the `aerospace` CLI). No dependencies, one `main.swift`, AeroSpace 
 
     ctrl-d = 'exec-and-forget ~/Applications/Workspaces.app/Contents/MacOS/Workspaces go'
     ctrl-shift-d = 'exec-and-forget ~/Applications/Workspaces.app/Contents/MacOS/Workspaces send'
+    # rename needs a free key; ctrl-shift-r is taken by flatten-workspace-tree here
+    # <key> = 'exec-and-forget ~/Applications/Workspaces.app/Contents/MacOS/Workspaces rename'
 
     [[on-window-detected]]
         if.app-id = 'com.vsenderov.workspaces'

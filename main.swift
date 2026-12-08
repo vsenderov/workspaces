@@ -1,8 +1,9 @@
 // Workspaces: a native overview panel for AeroSpace workspaces, bound to ctrl+d / ctrl+shift+d.
 //   Workspaces go      pick a workspace and jump there (aerospace workspace N)
 //   Workspaces send    pick a workspace and move the focused window there (stays here)
+//   Workspaces rename  rename the current workspace (moves its windows to the new name)
 //   Workspaces --dump  print the parsed workspace model and exit
-//   Workspaces --snapshot out.png [send] [type=17]   render the panel to a PNG and exit
+//   Workspaces --snapshot out.png [send|rename] [type=17] [enter] [fake=name]   render the panel to a PNG and exit
 // Data comes from three parallel aerospace CLI calls (JSON output, so titles survive intact).
 import AppKit
 import UniformTypeIdentifiers
@@ -11,7 +12,7 @@ import UniformTypeIdentifiers
 
 struct Win { let id: Int; let app: String; let bundle: String; let title: String }
 struct Space { let name: String; let monitor: String; var windows: [Win] }
-struct Model { var spaces: [Space] = []; var current: String?; var currentMonitor: String?; var focused: Win? }
+struct Model { var spaces: [Space] = []; var current: String?; var currentMonitor: String?; var focused: Win?; var allNames: [String] = [] }
 
 let aerospacePath: String = {
     let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
@@ -43,12 +44,13 @@ func win(_ o: [String: Any]) -> Win {
     Win(id: Int(str(o, "window-id")) ?? 0, app: str(o, "app-name"), bundle: str(o, "app-bundle-id"), title: str(o, "window-title"))
 }
 
-func loadModel() -> Model {
-    let calls: [[String]] = [
+func loadModel(names: Bool = false) -> Model {
+    var calls: [[String]] = [
         ["list-windows", "--all", "--json", "--format", "%{workspace}%{monitor-name}%{app-bundle-id}%{app-name}%{window-title}%{window-id}"],
         ["list-workspaces", "--focused", "--json", "--format", "%{workspace}%{monitor-name}"],
         ["list-windows", "--focused", "--json", "--format", "%{window-id}%{app-name}%{app-bundle-id}%{window-title}"],
     ]
+    if names { calls.append(["list-workspaces", "--all", "--json", "--format", "%{workspace}"]) }   // rename: every name, empty ones too
     var res = [Data](repeating: Data(), count: calls.count)
     let lock = NSLock()
     DispatchQueue.concurrentPerform(iterations: calls.count) { i in
@@ -71,6 +73,7 @@ func loadModel() -> Model {
     }
     if let c = jsonList(res[1]).first { m.current = str(c, "workspace"); m.currentMonitor = str(c, "monitor-name") }
     m.focused = jsonList(res[2]).first.map(win)
+    if names { m.allNames = jsonList(res[3]).map { str($0, "workspace") } }
     return m
 }
 
@@ -183,7 +186,8 @@ final class Overview: NSView {
         if !typed.isEmpty && !s.name.hasPrefix(typed) { return false }
         let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
         return search.split(separator: " ").allSatisfy { term in
-            s.windows.contains { $0.app.range(of: term, options: opts) != nil || $0.title.range(of: term, options: opts) != nil }
+            s.name.range(of: term, options: opts) != nil ||
+                s.windows.contains { $0.app.range(of: term, options: opts) != nil || $0.title.range(of: term, options: opts) != nil }
         }
     }
     func refilter() {
@@ -213,10 +217,10 @@ final class Overview: NSView {
         if send {
             guard let f = model.focused else { NSSound.beep(); return }
             window?.orderOut(nil)
-            aerospace(["move-node-to-workspace", "--window-id", String(f.id), target])
+            aerospace(["move-node-to-workspace", "--window-id", String(f.id), "--", target])
         } else {
             window?.orderOut(nil)
-            aerospace(["workspace", target])
+            aerospace(["workspace", "--", target])
         }
         exit(0)
     }
@@ -345,10 +349,10 @@ final class Overview: NSView {
         let mon = badge(shortMonitor(s.monitor), right: r.maxX - 12, y: r.minY + 12, fg: NSColor(white: 1, alpha: 0.7),
                         bg: NSColor(white: 1, alpha: 0.1), maxW: 110)
         if s.name == model.current { badge("● current", right: r.maxX - 12, y: mon.maxY + 4, fg: green, bg: greenBG, maxW: 100) }
-        let nf = NSFont.monospacedDigitSystemFont(ofSize: 36, weight: .bold)
+        let nf = NSFont.monospacedDigitSystemFont(ofSize: s.name.count > 3 ? 24 : 36, weight: .bold)   // named workspaces get a smaller title
         let num = NSMutableAttributedString(string: s.name, attributes: attrs(nf, primary))
         if !typed.isEmpty && s.name.hasPrefix(typed) { num.addAttribute(.foregroundColor, value: accentText, range: NSRange(location: 0, length: typed.utf16.count)) }
-        num.draw(with: NSRect(x: r.minX + 12, y: r.minY + 6, width: mon.minX - r.minX - 18, height: 44), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        num.draw(with: NSRect(x: r.minX + 12, y: r.minY + (s.name.count > 3 ? 12 : 6), width: mon.minX - r.minX - 18, height: 44), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
         // window rows
         let over = s.windows.count > rowsPerCard
         let shown = over ? (rowsPerCard > 1 ? Array(s.windows.prefix(rowsPerCard - 1)) : [s.windows[0]]) : s.windows
@@ -398,6 +402,121 @@ final class Overview: NSView {
     }
 }
 
+// MARK: - Rename panel
+
+/// One-field panel: the text starts as the current name, fully selected, so typing replaces it.
+final class RenameView: NSView {
+    let model: Model, old: String
+    var text: String, allSelected = true
+    var message: String?
+    var windows: [Win] { model.spaces.first { $0.name == old }?.windows ?? [] }
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+    var snapshotBackground = false
+
+    init(model: Model) {
+        self.model = model; old = model.current ?? ""; text = old
+        super.init(frame: NSRect(x: 0, y: 0, width: 540, height: 206))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func quit() { window?.orderOut(nil); exit(0) }
+    func insert(_ chars: String) {
+        for ch in chars where !ch.isNewline {
+            if ch.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || (0xF700...0xF8FF).contains($0.value) }) { continue }
+            if allSelected { text = ""; allSelected = false }
+            text.append(ch)
+        }
+        message = nil; needsDisplay = true
+    }
+    /// nil = fine to apply, "" = nothing to do (unchanged), otherwise the message to show.
+    func problem() -> String? {
+        let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return "Type a name" }
+        if name == old { return "" }
+        if old.isEmpty { return "Could not read the current workspace" }
+        if ["next", "prev", "focused"].contains(name.lowercased()) { return "“\(name)” is reserved by AeroSpace" }
+        if model.allNames.contains(where: { $0 != old && $0.caseInsensitiveCompare(name) == .orderedSame }) {
+            return "Workspace “\(name)” already exists. Pick another name."
+        }
+        return nil
+    }
+    func commit() {
+        switch problem() {
+        case ""?: quit()
+        case let m?: message = m; NSSound.beep(); needsDisplay = true; return
+        case nil: break
+        }
+        let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        window?.orderOut(nil)
+        let ws = windows
+        for w in ws { aerospace(["move-node-to-workspace", "--window-id", String(w.id), "--", name]) }
+        aerospace(["workspace", "--", name])   // with no windows this just creates/switches to the new name
+        if let f = model.focused, ws.contains(where: { $0.id == f.id }) { aerospace(["focus", "--window-id", String(f.id)]) }
+        exit(0)
+    }
+
+    override func keyDown(with e: NSEvent) {
+        let f = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if f.contains(.command) {
+            switch e.charactersIgnoringModifiers ?? "" {
+            case "q", "w", ".": quit()
+            case "a": allSelected = true; needsDisplay = true
+            case "v": if let p = NSPasteboard.general.string(forType: .string) { insert(p) }
+            default: break
+            }
+            return
+        }
+        switch e.keyCode {
+        case 53: quit()
+        case 36, 76: commit()
+        case 51, 117:
+            if allSelected || f.contains(.option) { text = "" } else if !text.isEmpty { text.removeLast() }
+            allSelected = false; message = nil; needsDisplay = true
+        case 123, 124, 125, 126: allSelected = false; needsDisplay = true
+        default:
+            if f.contains(.control) { return }
+            insert(e.characters ?? "")
+        }
+    }
+
+    override func draw(_ dirty: NSRect) {
+        if snapshotBackground { fill(bounds, 18, rgb(40, 40, 46)) }
+        stroke(bounds.insetBy(dx: 0.5, dy: 0.5), 18, NSColor(white: 1, alpha: 0.16), 1)
+        var x = pad
+        let mid = pad + headerH / 2
+        x += put("Rename workspace", .systemFont(ofSize: 15, weight: .semibold), primary, x: x, midY: mid) + 8
+        put("ctrl+shift+r", .systemFont(ofSize: 13), tertiary, x: x, midY: mid)
+        let n = windows.count
+        let mon = model.currentMonitor.map { " · " + shortMonitor($0) } ?? ""
+        put("Workspace \(old.isEmpty ? "?" : old) · \(n) window\(n == 1 ? "" : "s")\(mon)", .systemFont(ofSize: 12.5), secondary,
+            x: pad, midY: pad + headerH + 4)
+        let fr = NSRect(x: pad, y: pad + headerH + 22, width: bounds.width - 2 * pad, height: 42)
+        stroke(fr.insetBy(dx: -2, dy: -2), 11, accent.withAlphaComponent(0.25), 3)
+        fill(fr, 9, NSColor(white: 0, alpha: 0.3))
+        stroke(fr.insetBy(dx: 0.75, dy: 0.75), 9, accent, 1.5)
+        let tf = NSFont.systemFont(ofSize: 20, weight: .semibold)
+        let tw = min(ceil(NSAttributedString(string: text, attributes: attrs(tf, primary)).size().width), fr.width - 30)
+        if allSelected && !text.isEmpty { fill(NSRect(x: fr.minX + 12, y: fr.minY + 8, width: tw + 2, height: 26), 4, accent.withAlphaComponent(0.45)) }
+        if !text.isEmpty { put(text, tf, primary, x: fr.minX + 13, midY: fr.midY, maxW: tw) }
+        if !allSelected || text.isEmpty { accent.setFill(); NSRect(x: fr.minX + 14 + tw, y: fr.minY + 10, width: 2, height: 22).fill() }
+        let my = fr.maxY + 16
+        if let m = message, !m.isEmpty { put(m, .systemFont(ofSize: 12.5, weight: .medium), rgb(255, 120, 110), x: pad, midY: my) }
+        else { put("Its windows move to the new name; the old workspace disappears once empty.", .systemFont(ofSize: 12), tertiary, x: pad, midY: my) }
+        let fm = bounds.height - 14 - footerH / 2
+        let kf = NSFont.systemFont(ofSize: 11), lf = NSFont.systemFont(ofSize: 12)
+        x = pad
+        for (k, label) in [("↵", "rename"), ("esc", "cancel"), ("⌘A", "select all")] {
+            let kw = ceil(NSAttributedString(string: k, attributes: attrs(kf, primary)).size().width)
+            fill(NSRect(x: x, y: fm - 8, width: kw + 12, height: 16), 5, NSColor(white: 1, alpha: 0.12))
+            put(k, kf, NSColor(white: 1, alpha: 0.8), x: x + 6, midY: fm)
+            x += kw + 17
+            x += put(label, lf, tertiary, x: x, midY: fm) + 20
+        }
+    }
+}
+
 // MARK: - Window and app
 
 final class Panel: NSPanel {
@@ -434,9 +553,9 @@ func roundedMask(_ radius: CGFloat) -> NSImage {
 // MARK: - Main
 
 let args = Array(CommandLine.arguments.dropFirst())
-let sendMode = args.contains("send")
+let sendMode = args.contains("send"), renameMode = args.contains("rename")
 let t0 = Date()
-let model = loadModel()
+var model = loadModel(names: renameMode || args.contains("--dump"))
 
 if args.contains("--dump") {
     let ms = Int(Date().timeIntervalSince(t0) * 1000)
@@ -444,6 +563,7 @@ if args.contains("--dump") {
     print("aerospace: \(aerospacePath)  load: \(ms) ms  workspaces: \(model.spaces.count)  windows: \(model.spaces.reduce(0) { $0 + $1.windows.count })")
     print("current: \(model.current ?? "-") on \(model.currentMonitor ?? "-")")
     print("focused: \(model.focused.map { "#\($0.id) \($0.app) — \(cut($0.title))" } ?? "-")")
+    print("all workspace names: " + model.allNames.joined(separator: " "))
     print("screens: " + NSScreen.screens.map(\.localizedName).joined(separator: " | "))
     for s in model.spaces {
         let ws = s.windows.map { w in "\(w.app)\(w.bundle.isEmpty ? "(no id)" : "")" + (w.title.isEmpty ? "" : " «\(cut(w.title))»") }
@@ -452,17 +572,37 @@ if args.contains("--dump") {
     exit(0)
 }
 
+// Snapshot-only test data: fake=name adds a named workspace with the first workspace's windows.
+if args.contains("--snapshot") {
+    for a in args where a.hasPrefix("fake=") {
+        model.spaces.append(Space(name: String(a.dropFirst(5)), monitor: model.spaces.first?.monitor ?? "", windows: model.spaces.first?.windows ?? []))
+        model.allNames.append(String(a.dropFirst(5)))
+    }
+    model.spaces.sort { a, b in
+        switch (Int(a.name), Int(b.name)) {
+        case let (x?, y?): return x < y
+        case (_?, nil): return true
+        case (nil, _?): return false
+        default: return a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+}
+
 let screen = pickScreen(model.currentMonitor)
-let view = Overview(model: model, send: sendMode, area: screen.visibleFrame.size)
+let overview = renameMode ? nil : Overview(model: model, send: sendMode, area: screen.visibleFrame.size)
+let renamer = renameMode ? RenameView(model: model) : nil
+let view: NSView = overview ?? renamer!
 
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     _ = NSApplication.shared
-    view.snapshotBackground = true
-    for a in args where a.hasPrefix("type=") { view.insert(String(a.dropFirst(5))) }
+    overview?.snapshotBackground = true
+    renamer?.snapshotBackground = true
+    for a in args where a.hasPrefix("type=") { overview?.insert(String(a.dropFirst(5))); renamer?.insert(String(a.dropFirst(5))) }
+    if args.contains("enter"), let r = renamer { r.message = r.problem().map { $0.isEmpty ? "(unchanged: would just close)" : $0 } ?? "(valid: would rename)"; print("rename check: \(r.message!)") }
     let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
     view.cacheDisplay(in: view.bounds, to: rep)
     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
-    print("snapshot \(Int(view.bounds.width))x\(Int(view.bounds.height)) cols=\(view.cols) rowsPerCard=\(view.rowsPerCard) screen=\(screen.localizedName) \(Int(screen.visibleFrame.width))x\(Int(screen.visibleFrame.height))")
+    print("snapshot \(Int(view.bounds.width))x\(Int(view.bounds.height)) cols=\(overview?.cols ?? 0) rowsPerCard=\(overview?.rowsPerCard ?? 0) screen=\(screen.localizedName) \(Int(screen.visibleFrame.width))x\(Int(screen.visibleFrame.height))")
     exit(0)
 }
 

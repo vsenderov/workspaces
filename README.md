@@ -7,11 +7,19 @@ as JSON from the `aerospace` CLI). No dependencies, one `main.swift`, AeroSpace 
 
 - `Workspaces go` jumps to the picked workspace (`aerospace workspace N`).
 - `Workspaces send` moves the focused window there and stays put (`aerospace move-node-to-workspace --window-id ID N`).
-- `Workspaces rename` renames the current workspace. AeroSpace cannot rename in place, so this moves every
-  window of the focused workspace to the new name (`move-node-to-workspace --window-id ID NAME`), switches
-  there and refocuses the window you were on; the old workspace disappears once empty. The field starts with
-  the current name selected; Enter applies, Esc cancels. Input is trimmed; empty or unchanged input does
-  nothing; an existing name (any case) or `next`/`prev`/`focused` or a leading `-` is refused with an inline message, never merged.
+- `Workspaces rename` renames the current workspace. AeroSpace cannot rename in place, so the windows move
+  to the new name, which is created on the same monitor. With the patched AeroSpace (`aerospace dump-tree`)
+  the layout is replayed: the exact tree (nested containers, h/v, tiles or accordion), the sizes, the
+  focus order and AeroSpace fullscreen are rebuilt; native macOS fullscreen and hidden-app windows can only
+  be moved across. With stock AeroSpace it falls back to a plain move of the windows. The old workspace
+  disappears once empty. The field starts with the current name selected; Enter applies, Esc cancels. Input
+  is trimmed; empty or unchanged input does nothing; an existing name (any case) or `next`/`prev`/`focused`
+  or a leading `-` is refused with an inline message, never merged.
+- `Workspaces replay OLD NEW [--monitor NAME] [--focus ID] [--ids 1,2,3] [--dry-run]` is the headless helper
+  that rename starts detached (the panel must exit at once: synchronous aerospace calls while it lives stall
+  AeroSpace for ~1.6 s). `--dry-run` prints the commands without running them. Offline test hooks:
+  `replay --plan dump.json NEW`, `replay --plan-sizes old.json cur.json`; `tests/replay_sim.py` checks the
+  planner against a model of AeroSpace's tree commands on random trees.
 - `Workspaces --dump` prints the parsed model; `--snapshot out.png [send|rename] [type=17] [enter] [fake=name]`
   renders the panel to a PNG (`enter` only shows the rename validation, `fake=` adds a test workspace).
 

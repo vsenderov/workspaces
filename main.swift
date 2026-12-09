@@ -1,7 +1,8 @@
 // Workspaces: a native overview panel for AeroSpace workspaces, bound to ctrl+d / ctrl+shift+d.
 //   Workspaces go      pick a workspace and jump there (aerospace workspace N)
 //   Workspaces send    pick a workspace and move the focused window there (stays here)
-//   Workspaces rename  rename the current workspace (moves its windows to the new name)
+//   Workspaces rename  rename the current workspace (moves its windows to the new name, keeping the layout)
+//   Workspaces replay OLD NEW   what rename runs detached: rebuild OLD's exact tree under the name NEW
 //   Workspaces --dump  print the parsed workspace model and exit
 //   Workspaces --snapshot out.png [send|rename] [type=17] [enter] [fake=name]   render the panel to a PNG and exit
 // Data comes from three parallel aerospace CLI calls (JSON output, so titles survive intact).
@@ -32,7 +33,7 @@ func log(_ line: String) {
 }
 
 @discardableResult
-func aerospace(_ args: [String]) -> Data {
+func aerospaceRun(_ args: [String]) -> (status: Int32, out: Data) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: aerospacePath)
     p.arguments = args
@@ -40,36 +41,35 @@ func aerospace(_ args: [String]) -> Data {
     p.standardOutput = out
     p.standardError = err
     let t0 = Date()
-    do { try p.run() } catch { log("aerospace \(args.joined(separator: " ")) -> launch failed: \(error)"); return Data() }
+    do { try p.run() } catch { log("aerospace \(args.joined(separator: " ")) -> launch failed: \(error)"); return (-1, Data()) }
     let d = out.fileHandleForReading.readDataToEndOfFile()
     let e = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     p.waitUntilExit()
     let shown = args.first?.hasPrefix("list-") == true ? Array(args.prefix(3)) : args   // keep read calls short
-    log("aerospace \(shown.joined(separator: " ")) -> exit \(p.terminationStatus), \(d.count) B out, \(Int(Date().timeIntervalSince(t0) * 1000)) ms" + (e.isEmpty ? "" : ", stderr: \(e.prefix(300))"))
+    let call = String(shown.joined(separator: " ").prefix(2000))
+    log("aerospace \(call) -> exit \(p.terminationStatus), \(d.count) B out, \(Int(Date().timeIntervalSince(t0) * 1000)) ms" + (e.isEmpty ? "" : ", stderr: \(e.prefix(600))"))
     if p.terminationStatus != 0 && !e.isEmpty { FileHandle.standardError.write(Data("aerospace: \(e)\n".utf8)) }
-    return d
+    return (p.terminationStatus, d)
 }
 
-/// Rename = create the new name on the current monitor first (`workspace NAME` makes it there),
-/// then move the windows in; the old workspace empties and disappears.
-/// Runs in a detached shell so the panel can close at once and a new panel
-/// (which force-terminates older instances) cannot cut the rename short.
-func renameDetached(name: String, focus: String, ids: [String]) {
-    let script = """
-    A="$1"; L="$2"; N="$3"; F="$4"; shift 4
-    run() { s=$(date +%s); "$A" "$@" 2>>"$L"; c=$?; printf '%s [rename-sh] aerospace %s -> exit %s (%ss)\\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$*" "$c" "$(( $(date +%s) - s ))" >> "$L"; }
-    run workspace "$N"
-    for id in "$@"; do run move-node-to-workspace --window-id "$id" "$N"; done
-    [ -n "$F" ] && run focus --window-id "$F"
-    """
+@discardableResult
+func aerospace(_ args: [String]) -> Data { aerospaceRun(args).out }
+
+/// Rename = rebuild the old workspace under the new name (same monitor, same tree, sizes and focus order).
+/// The work is done by `Workspaces replay`, a separate headless process of this same binary. It is
+/// detached so the panel can close at once (synchronous aerospace calls while the panel lives stall
+/// AeroSpace for ~1.6 s) and a new panel (which force-terminates older panel instances) cannot cut it short.
+func renameDetached(old: String, name: String, focus: String, monitor: String, ids: [String]) {
+    var argv = ["replay", old, name, "--monitor", monitor, "--ids", ids.joined(separator: ",")]
+    if !focus.isEmpty { argv += ["--focus", focus] }
     let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/sh")
-    p.arguments = ["-c", script, "sh", aerospacePath, logURL.path, name, focus] + ids
+    p.executableURL = URL(fileURLWithPath: Bundle.main.executablePath ?? CommandLine.arguments[0])
+    p.arguments = argv
     p.standardInput = FileHandle.nullDevice
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
-    do { try p.run(); log("rename handed to sh pid \(p.processIdentifier)") }
-    catch { log("rename: could not start sh: \(error)") }
+    do { try p.run(); log("rename handed to replay pid \(p.processIdentifier)") }
+    catch { log("rename: could not start replay: \(error)") }
 }
 
 /// Fire an aerospace command and return at once. The panel must quit before AeroSpace
@@ -513,7 +513,7 @@ final class RenameView: NSView {
         let ws = windows
         log("rename \(old) -> \(name): \(ws.count) window(s) \(ws.map { String($0.id) }.joined(separator: ","))")
         let focus = model.focused.flatMap { f in ws.contains(where: { $0.id == f.id }) ? String(f.id) : nil } ?? ""
-        renameDetached(name: name, focus: focus, ids: ws.map { String($0.id) })
+        renameDetached(old: old, name: name, focus: focus, monitor: model.currentMonitor ?? "", ids: ws.map { String($0.id) })
         exit(0)
     }
 
@@ -610,9 +610,298 @@ func roundedMask(_ radius: CGFloat) -> NSImage {
     return img
 }
 
+// MARK: - Replay: rename that keeps the layout
+//
+// `Workspaces replay OLD NEW [--monitor NAME] [--focus ID] [--ids 1,2,3] [--dry-run]` is what Enter in the
+// rename panel hands off to (detached, so the panel can exit at once; synchronous aerospace calls while the
+// panel lives would stall AeroSpace). It reads the exact tree of OLD with the patched `aerospace dump-tree`,
+// moves the windows to NEW in depth-first order, rebuilds the nesting with join-with/move, restores
+// layouts, sizes and focus order, and pins NEW to the monitor OLD was on. Without dump-tree (stock
+// AeroSpace) it falls back to the plain move of earlier versions.
+// Test hooks that need no AeroSpace: `replay --plan dump.json NEW` and `replay --plan-sizes old.json cur.json`.
+
+final class DNode {
+    let isWindow: Bool
+    var id = 0
+    var layout = "tiles", orientation = "h"
+    var weight: Double?, permille: Int?
+    var mru: [Int] = []
+    var children: [DNode] = []
+    var fullscreen = false
+    init(isWindow: Bool) { self.isWindow = isWindow }
+    var leaves: [Int] { isWindow ? [id] : children.flatMap { $0.leaves } }
+    var kind: String { "\(orientation)_\(layout)" }
+    /// Compact structural signature, for example h_tiles[1,v_accordion[2,3],4].
+    var sig: String { isWindow ? String(id) : kind + "[" + children.map { $0.sig }.joined(separator: ",") + "]" }
+}
+
+struct Dump {
+    var workspace = ""
+    var monitorId: Int?
+    var monitorName = ""
+    var root: DNode?
+    var floating: [Int] = [], macosFullscreen: [Int] = [], hidden: [Int] = []
+}
+
+func parseNode(_ o: [String: Any]) -> DNode? {
+    let type = o["type"] as? String
+    let n = DNode(isWindow: type == "window")
+    if let w = o["weight"] as? NSNumber { n.weight = w.doubleValue }
+    if let p = o["weightPermille"] as? NSNumber { n.permille = p.intValue }
+    if n.isWindow {
+        guard let id = (o["windowId"] as? NSNumber)?.intValue else { return nil }
+        n.id = id
+        n.fullscreen = (o["isFullscreen"] as? Bool) ?? false
+    } else {
+        guard type == "container" else { return nil }
+        n.layout = o["layout"] as? String ?? "tiles"
+        n.orientation = o["orientation"] as? String ?? "h"
+        n.mru = (o["mruChildIndices"] as? [NSNumber])?.map { $0.intValue } ?? []
+        for c in (o["children"] as? [[String: Any]]) ?? [] {
+            guard let k = parseNode(c) else { return nil }
+            n.children.append(k)
+        }
+    }
+    return n
+}
+
+func parseDump(_ data: Data) -> Dump? {
+    guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    var d = Dump()
+    d.workspace = o["workspace"] as? String ?? ""
+    if let m = o["monitor"] as? [String: Any] {
+        d.monitorId = (m["monitorId"] as? NSNumber)?.intValue
+        d.monitorName = m["name"] as? String ?? ""
+    }
+    if let t = o["tiling"] as? [String: Any] {
+        guard let r = parseNode(t) else { return nil }
+        d.root = r
+    }
+    func ids(_ k: String) -> [Int] { ((o[k] as? [[String: Any]]) ?? []).compactMap { ($0["windowId"] as? NSNumber)?.intValue } }
+    d.floating = ids("floating"); d.macosFullscreen = ids("macosFullscreen"); d.hidden = ids("macosHiddenApps")
+    return d
+}
+
+struct ReplayPlan {
+    var moves: [[String]] = []       // every window to NEW (tiling ones depth-first, then the rest)
+    var structure: [[String]] = []   // root layout, nesting, layouts, focus order, fullscreen
+}
+
+func opposite(_ o: String) -> String { o == "h" ? "v" : "h" }
+
+/// Nested containers are built top-down. After the depth-first move, the leaves of a container are
+/// consecutive flat children of its parent: `join-with` pairs the first two (the new container gets
+/// the opposite orientation of the parent, as in a normalized tree), `move` pulls the rest in,
+/// then the container is rebuilt the same way inside itself.
+func planNesting(_ node: DNode, _ cmds: inout [[String]]) {
+    let fwd = node.orientation == "h" ? "right" : "down"
+    let back = node.orientation == "h" ? "left" : "up"
+    for child in node.children where !child.isWindow {
+        let l = child.leaves
+        guard l.count >= 2 else { continue }
+        cmds.append(["join-with", "--window-id", String(l[0]), fwd])
+        if l.count > 2 {
+            cmds.append(["focus", "--window-id", String(l[1])])   // the pulled-in window lands after the most recent child
+            for k in 2..<l.count { cmds.append(["move", "--window-id", String(l[k]), back]) }
+        }
+        if child.orientation != opposite(node.orientation) {
+            cmds.append(["layout", "--window-id", String(l[0]), child.kind])
+        } else if child.layout == "accordion" {
+            cmds.append(["layout", "--window-id", String(l[0]), "accordion"])
+        }
+        planNesting(child, &cmds)
+    }
+}
+
+/// Leaves in the order that, focused one after the other, reproduces the most-recently-used order
+/// of every container (least recent child subtree first).
+func mruSequence(_ n: DNode) -> [Int] {
+    if n.isWindow { return [n.id] }
+    var order = n.mru.filter { $0 >= 0 && $0 < n.children.count }
+    for i in n.children.indices where !order.contains(i) { order.append(i) }
+    return order.reversed().flatMap { mruSequence(n.children[$0]) }
+}
+
+func fullscreenIds(_ n: DNode) -> [Int] {
+    n.isWindow ? (n.fullscreen ? [n.id] : []) : n.children.flatMap { fullscreenIds($0) }
+}
+
+func planReplay(_ d: Dump, new: String, extraIds: [Int]) -> ReplayPlan {
+    var p = ReplayPlan()
+    var seen = Set<Int>()
+    var order: [Int] = []
+    for id in (d.root?.leaves ?? []) + d.floating + d.macosFullscreen + d.hidden + extraIds where seen.insert(id).inserted { order.append(id) }
+    p.moves = order.map { ["move-node-to-workspace", "--window-id", String($0), new] }
+    if let root = d.root {
+        p.structure.append(["layout", "--workspace", new, "--root", root.kind])
+        planNesting(root, &p.structure)
+        for id in mruSequence(root) { p.structure.append(["focus", "--window-id", String(id)]) }
+        for id in fullscreenIds(root) { p.structure.append(["fullscreen", "on", "--window-id", String(id)]) }
+    }
+    return p
+}
+
+/// Number of container levels below the root (0 when the root holds only windows).
+func containerDepth(_ n: DNode) -> Int { n.isWindow ? -1 : 1 + (n.children.map { containerDepth($0) }.max() ?? -1) }
+
+/// Size commands for the containers at one `depth` (root = 0) that turn the weights of `cur` (the rebuilt
+/// workspace) into the shares of `old`. One level per call: the weights of the inner containers are only
+/// meaningful (pixels) after the outer levels have been resized and AeroSpace has laid the tree out again.
+func planSizes(old: DNode, cur: DNode, depth: Int) -> [[String]] {
+    var cmds: [[String]] = []
+    func walk(_ o: DNode, _ c: DNode, _ level: Int) {
+        guard !o.isWindow, !c.isWindow, o.children.count == c.children.count, level <= depth else { return }
+        let n = o.children.count
+        if level == depth, o.layout == "tiles", n >= 2 {
+            let pOld = o.children.map { $0.permille }, pCur = c.children.map { $0.permille }, wCur = c.children.map { $0.weight }
+            if !pOld.contains(where: { $0 == nil }), !wCur.contains(where: { $0 == nil }), !pCur.contains(where: { $0 == nil }) {
+                let differs = zip(pOld, pCur).contains { abs($0!  - $1!) > 3 }
+                // The window whose resize hits this very child: the child itself, or a window directly inside it.
+                // For a container child any window inside works as long as every container on the way down is
+                // an accordion or runs the other way (resize climbs to the first tiles parent that has the
+                // asked orientation, so a tiles container along `o` in between would catch the resize).
+                func usable(_ k: DNode) -> Bool { k.layout == "accordion" || k.orientation != o.orientation }
+                func handle(_ c: DNode) -> Int? {
+                    if let w = c.children.first(where: { $0.isWindow }) { return w.id }
+                    for k in c.children where usable(k) { if let h = handle(k) { return h } }
+                    return nil
+                }
+                let handles: [Int?] = o.children.map { k in k.isWindow ? k.id : (usable(k) ? handle(k) : nil) }
+                let lacking = handles.indices.filter { handles[$0] == nil }
+                if differs, lacking.count <= 1 {
+                    let free = lacking.first ?? n - 1
+                    // `resize +d` adds d to the child and takes d/(n-1) from every sibling, whatever the order,
+                    // so with the `free` child left alone each other child needs d = (n-1)(e - e_free)/n,
+                    // where e is how far its weight is from the wanted share.
+                    let cw = wCur.map { $0! }
+                    let sum = cw.reduce(0, +)
+                    let psum = Double(pOld.map { $0! }.reduce(0, +))
+                    let e = (0..<n).map { Double(pOld[$0]!) / psum * sum - cw[$0] }
+                    let dim = o.orientation == "h" ? "width" : "height"
+                    for i in 0..<n where i != free {
+                        let d = Int((Double(n - 1) * (e[i] - e[free]) / Double(n)).rounded())
+                        if d != 0 { cmds.append(["resize", "--window-id", String(handles[i]!), dim, d > 0 ? "+\(d)" : "\(d)"]) }
+                    }
+                }
+            }
+        }
+        for i in 0..<n { walk(o.children[i], c.children[i], level + 1) }
+    }
+    walk(old, cur, 0)
+    return cmds
+}
+
+/// A word of AeroSpace's shell syntax, or nil when the text cannot be quoted (it holds both quote kinds).
+func evalWord(_ s: String) -> String? {
+    if !s.isEmpty, s.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_.+-".contains($0)) }) { return s }
+    if !s.contains("'") { return "'\(s)'" }
+    if !s.contains("\"") { return "\"\(s)\"" }
+    return nil
+}
+
+/// One `aerospace eval` for the whole list: a single round trip and a single refresh instead of one per command.
+func runBatch(_ cmds: [[String]], _ label: String) {
+    guard !cmds.isEmpty else { return }
+    var parts: [String] = []
+    for c in cmds {
+        let words = c.compactMap(evalWord)
+        if words.count != c.count {
+            log("replay: \(label): a name cannot be quoted for eval, running \(cmds.count) command(s) one by one")
+            for c in cmds { aerospaceRun(c) }
+            return
+        }
+        parts.append(words.joined(separator: " "))
+    }
+    log("replay: \(label): \(cmds.count) command(s)")
+    aerospaceRun(["eval", "--", parts.joined(separator: "; ")])
+}
+
+func monitorId(named name: String) -> String? {
+    guard !name.isEmpty else { return nil }
+    let out = String(decoding: aerospace(["list-monitors", "--format", "%{monitor-id}|%{monitor-name}"]), as: UTF8.self)
+    for line in out.split(separator: "\n") {
+        let p = line.split(separator: "|", maxSplits: 1).map(String.init)
+        if p.count == 2 && p[1] == name { return p[0] }
+    }
+    return nil
+}
+
+func readFile(_ path: String) -> Data { (try? Data(contentsOf: URL(fileURLWithPath: path))) ?? Data() }
+
+func printPlan(_ p: ReplayPlan) {
+    print("# moves"); p.moves.forEach { print($0.joined(separator: " ")) }
+    print("# structure"); p.structure.forEach { print($0.joined(separator: " ")) }
+}
+
+func runReplay(_ a: [String]) -> Never {
+    func opt(_ f: String) -> String? { a.firstIndex(of: f).flatMap { $0 + 1 < a.count ? a[$0 + 1] : nil } }
+    // Offline test hooks.
+    if a.first == "--plan", a.count >= 3 {
+        guard let d = parseDump(readFile(a[1])) else { print("cannot parse \(a[1])"); exit(1) }
+        printPlan(planReplay(d, new: a[2], extraIds: [])); exit(0)
+    }
+    if a.first == "--plan-sizes", a.count >= 4 {
+        guard let o = parseDump(readFile(a[1]))?.root, let c = parseDump(readFile(a[2]))?.root, let depth = Int(a[3]) else { print("cannot parse dumps"); exit(1) }
+        print(containerDepth(o))
+        planSizes(old: o, cur: c, depth: depth).forEach { print($0.joined(separator: " ")) }; exit(0)
+    }
+    guard a.count >= 2 else { FileHandle.standardError.write(Data("usage: Workspaces replay OLD NEW [--monitor NAME] [--focus ID] [--ids 1,2,3] [--dry-run]\n".utf8)); exit(2) }
+    let old = a[0], new = a[1]
+    let monitorName = opt("--monitor") ?? "", focusId = opt("--focus") ?? ""
+    let ids = (opt("--ids") ?? "").split(separator: ",").compactMap { Int($0) }
+    let dry = a.contains("--dry-run")
+    log("replay \(old) -> \(new): \(ids.count) window(s), monitor '\(monitorName)', focus '\(focusId)'\(dry ? ", dry run" : "")")
+
+    let (st, data) = aerospaceRun(["dump-tree", "--workspace", old])
+    guard st == 0, let dump = parseDump(data), let root = dump.root else {
+        log("replay: dump-tree unavailable (exit \(st)); moving the windows without the layout")
+        if dry { print("dump-tree unavailable"); exit(1) }
+        aerospaceRun(["workspace", new])
+        for id in ids { aerospaceRun(["move-node-to-workspace", "--window-id", String(id), new]) }
+        if let m = monitorId(named: monitorName) { aerospaceRun(["move-workspace-to-monitor", "--workspace", new, m]) }
+        aerospaceRun(["workspace", new])
+        if !focusId.isEmpty { aerospaceRun(["focus", "--window-id", focusId]) }
+        exit(0)
+    }
+    let plan = planReplay(dump, new: new, extraIds: ids)
+    log("replay: tree \(root.sig)")
+    if dry { printPlan(plan); exit(0) }
+
+    aerospaceRun(["workspace", new])
+    if let m = dump.monitorId.map(String.init) ?? monitorId(named: monitorName) {
+        aerospaceRun(["move-workspace-to-monitor", "--workspace", new, m])   // `workspace NEW` may create it on another monitor
+        aerospaceRun(["workspace", new])
+    }
+    runBatch(plan.moves, "move")
+    runBatch(plan.structure, "structure")
+
+    // Sizes, one container level at a time (outermost first), each time from the weights AeroSpace
+    // computed for the rebuilt tree.
+    for level in 0...max(0, containerDepth(root)) {
+        var cur: DNode?
+        for _ in 0..<5 {
+            usleep(150_000)
+            let (s2, d2) = aerospaceRun(["dump-tree", "--workspace", new])
+            if s2 == 0, let r = parseDump(d2)?.root { cur = r; if r.children.allSatisfy({ $0.weight != nil }) { break } }
+        }
+        guard let c = cur, c.sig == root.sig else {
+            log("replay: rebuilt tree differs or cannot be read, sizes skipped. wanted \(root.sig) got \(cur?.sig ?? "-")")
+            break
+        }
+        runBatch(planSizes(old: root, cur: c, depth: level), "sizes level \(level)")
+    }
+    aerospaceRun(["workspace", new])
+    if !focusId.isEmpty { aerospaceRun(["focus", "--window-id", focusId]) }
+    if let r = parseDump(aerospaceRun(["dump-tree", "--workspace", new]).out)?.root {
+        log(r.sig == root.sig ? "replay: verified, tree matches" : "replay: MISMATCH wanted \(root.sig) got \(r.sig)")
+    }
+    exit(0)
+}
+
 // MARK: - Main
 
 let args = Array(CommandLine.arguments.dropFirst())
+if args.first == "replay" { runReplay(Array(args.dropFirst())) }   // headless: never touches NSApplication
 let sendMode = args.contains("send"), renameMode = args.contains("rename")
 let t0 = Date()
 var model = loadModel(names: renameMode || args.contains("--dump") || args.contains("--rename-to"))

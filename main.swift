@@ -39,12 +39,13 @@ func aerospace(_ args: [String]) -> Data {
     let out = Pipe(), err = Pipe()
     p.standardOutput = out
     p.standardError = err
+    let t0 = Date()
     do { try p.run() } catch { log("aerospace \(args.joined(separator: " ")) -> launch failed: \(error)"); return Data() }
     let d = out.fileHandleForReading.readDataToEndOfFile()
     let e = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     p.waitUntilExit()
     let shown = args.first?.hasPrefix("list-") == true ? Array(args.prefix(3)) : args   // keep read calls short
-    log("aerospace \(shown.joined(separator: " ")) -> exit \(p.terminationStatus), \(d.count) B out" + (e.isEmpty ? "" : ", stderr: \(e.prefix(300))"))
+    log("aerospace \(shown.joined(separator: " ")) -> exit \(p.terminationStatus), \(d.count) B out, \(Int(Date().timeIntervalSince(t0) * 1000)) ms" + (e.isEmpty ? "" : ", stderr: \(e.prefix(300))"))
     if p.terminationStatus != 0 && !e.isEmpty { FileHandle.standardError.write(Data("aerospace: \(e)\n".utf8)) }
     return d
 }
@@ -69,6 +70,20 @@ func renameDetached(name: String, focus: String, ids: [String]) {
     p.standardError = FileHandle.nullDevice
     do { try p.run(); log("rename handed to sh pid \(p.processIdentifier)") }
     catch { log("rename: could not start sh: \(error)") }
+}
+
+/// Fire an aerospace command and return at once. The panel must quit before AeroSpace
+/// handles it: while our main thread blocks waiting, AeroSpace's accessibility queries to
+/// this (frontmost) app stall for ~1.6 s, which was the ctrl+d lag.
+func aerospaceDetached(_ args: [String]) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: aerospacePath)
+    p.arguments = args
+    p.standardInput = FileHandle.nullDevice
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run(); log("aerospace \(args.joined(separator: " ")) -> detached pid \(p.processIdentifier)") }
+    catch { log("aerospace \(args.joined(separator: " ")) -> launch failed: \(error)") }
 }
 
 /// Set before acting: hiding the panel resigns key, and the resign handlers must not quit mid-action.
@@ -263,8 +278,8 @@ final class Overview: NSView {
         if let s = sel { target = spaces[s].name } else if !typed.isEmpty { target = typed } else { NSSound.beep(); return }
         if send && model.focused == nil { NSSound.beep(); return }
         acting = true
-        window?.orderOut(nil)
-        if send { _ = sendTo(target, model.focused) } else { goTo(target) }
+        if send { aerospaceDetached(["move-node-to-workspace", "--window-id", String(model.focused!.id), target]) }
+        else { aerospaceDetached(["workspace", target]) }
         exit(0)
     }
     func move(_ d: Int) {

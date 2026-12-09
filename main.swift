@@ -49,6 +49,28 @@ func aerospace(_ args: [String]) -> Data {
     return d
 }
 
+/// Rename = create the new name on the current monitor first (`workspace NAME` makes it there),
+/// then move the windows in; the old workspace empties and disappears.
+/// Runs in a detached shell so the panel can close at once and a new panel
+/// (which force-terminates older instances) cannot cut the rename short.
+func renameDetached(name: String, focus: String, ids: [String]) {
+    let script = """
+    A="$1"; L="$2"; N="$3"; F="$4"; shift 4
+    run() { s=$(date +%s); "$A" "$@" 2>>"$L"; c=$?; printf '%s [rename-sh] aerospace %s -> exit %s (%ss)\\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$*" "$c" "$(( $(date +%s) - s ))" >> "$L"; }
+    run workspace "$N"
+    for id in "$@"; do run move-node-to-workspace --window-id "$id" "$N"; done
+    [ -n "$F" ] && run focus --window-id "$F"
+    """
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", script, "sh", aerospacePath, logURL.path, name, focus] + ids
+    p.standardInput = FileHandle.nullDevice
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run(); log("rename handed to sh pid \(p.processIdentifier)") }
+    catch { log("rename: could not start sh: \(error)") }
+}
+
 /// Set before acting: hiding the panel resigns key, and the resign handlers must not quit mid-action.
 var acting = false
 
@@ -475,9 +497,8 @@ final class RenameView: NSView {
         window?.orderOut(nil)
         let ws = windows
         log("rename \(old) -> \(name): \(ws.count) window(s) \(ws.map { String($0.id) }.joined(separator: ","))")
-        for w in ws { aerospace(["move-node-to-workspace", "--window-id", String(w.id), name]) }
-        aerospace(["workspace", name])   // with no windows this just creates/switches to the new name
-        if let f = model.focused, ws.contains(where: { $0.id == f.id }) { aerospace(["focus", "--window-id", String(f.id)]) }
+        let focus = model.focused.flatMap { f in ws.contains(where: { $0.id == f.id }) ? String(f.id) : nil } ?? ""
+        renameDetached(name: name, focus: focus, ids: ws.map { String($0.id) })
         exit(0)
     }
 

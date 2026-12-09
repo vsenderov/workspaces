@@ -1,2 +1,5 @@
 Workspaces.app
 *.png
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,128 @@
+# AeroSpace config — rebuilt from chat fragments + workflow notes
+# Location: ~/.config/aerospace/aerospace.toml (official load path)
+# Docs: https://nikitabobko.github.io/AeroSpace/guide
+
+config-version = 2
+
+enable-normalization-flatten-containers = true
+enable-normalization-opposite-orientation-for-nested-containers = true
+
+start-at-login = true
+
+default-root-container-layout = 'tiles'
+default-root-container-orientation = 'auto'
+
+# Mission Control tiny-windows fix (run once in Terminal):
+#   defaults write com.apple.dock expose-group-apps -bool true && killall Dock
+
+accordion-padding = 50
+
+# [gaps]
+# inner.horizontal = 10
+# inner.vertical = 10
+# outer.left = 10
+# outer.bottom = 10
+# outer.top = 10
+# outer.right = 10
+
+# on-focus-changed = ['move-mouse window-lazy-center']
+on-focused-monitor-changed = ['move-mouse monitor-lazy-center', 'exec-and-forget ~/.config/aerospace/scripts/click-empty-monitor.sh']
+
+[mode.main.binding]
+    # Emergency: pause/resume AeroSpace
+    ctrl-shift-e = 'enable toggle'
+
+    # Focus (crosses monitors at the edge)
+    ctrl-h = 'focus --boundaries all-monitors-outer-frame left'
+    ctrl-j = 'focus --boundaries all-monitors-outer-frame down'
+    ctrl-k = 'focus --boundaries all-monitors-outer-frame up'
+    ctrl-l = 'focus --boundaries all-monitors-outer-frame right'
+
+    ctrl-left = 'focus --boundaries all-monitors-outer-frame left'
+    ctrl-down = 'focus --boundaries all-monitors-outer-frame down'
+    ctrl-up = 'focus --boundaries all-monitors-outer-frame up'
+    ctrl-right = 'focus --boundaries all-monitors-outer-frame right'
+
+    # Move windows (crosses monitors at the edge)
+    ctrl-shift-h = 'move --boundaries all-monitors-outer-frame left'
+    ctrl-shift-j = 'move --boundaries all-monitors-outer-frame down'
+    ctrl-shift-k = 'move --boundaries all-monitors-outer-frame up'
+    ctrl-shift-l = 'move --boundaries all-monitors-outer-frame right'
+
+    # Join / reparent
+    ctrl-shift-left = 'join-with left'
+    ctrl-shift-down = 'join-with down'
+    ctrl-shift-up = 'join-with up'
+    ctrl-shift-right = 'join-with right'
+
+    # Layout
+    # ctrl-shift-r = 'flatten-workspace-tree'  (still available in service mode: r)
+    ctrl-shift-r = 'exec-and-forget ~/Applications/Workspaces.app/Contents/MacOS/Workspaces rename'
+        ctrl-f = 'layout floating tiling'
+    ctrl-slash = 'layout tiles horizontal vertical'
+    ctrl-enter = 'layout accordion horizontal vertical'
+
+    ctrl-minus = 'resize smart -50'
+    ctrl-equal = 'resize smart +50'
+
+    # Workspace / monitor navigation
+    ctrl-tab = 'workspace-back-and-forth'
+    ctrl-shift-tab = 'move-workspace-to-monitor next'
+    ctrl-shift-sectionSign = 'move-workspace-to-monitor prev'
+    alt-tab = 'workspace prev --wrap-around'
+    alt-shift-tab = 'workspace next --wrap-around'
+
+    ctrl-shift-semicolon = 'mode service'
+
+    # Scripts live in ~/.config/aerospace/scripts/ (requires choose-gui for *-window / *workspace pickers)
+    ctrl-s = 'exec-and-forget ~/.config/aerospace/scripts/focus-window.sh'
+    ctrl-shift-s = 'exec-and-forget ~/.config/aerospace/scripts/pull-window.sh'
+    # Fallback text pickers (choose-gui):
+    # ctrl-d = 'exec-and-forget ~/.config/aerospace/scripts/jump-workspace.sh'
+    # ctrl-shift-d = 'exec-and-forget ~/.config/aerospace/scripts/send-to-workspace.sh'
+    # Workspaces overview panel (~/src/workspaces):
+    ctrl-d = 'exec-and-forget ~/Applications/Workspaces.app/Contents/MacOS/Workspaces go'
+    ctrl-shift-d = 'exec-and-forget ~/Applications/Workspaces.app/Contents/MacOS/Workspaces send'
+    ctrl-n = 'exec-and-forget ~/.config/aerospace/scripts/new-workspace.sh'
+    ctrl-shift-n = 'exec-and-forget ~/.config/aerospace/scripts/move-to-new-workspace.sh'
+
+[mode.service.binding]
+    esc = ['reload-config', 'mode main']
+    r = ['flatten-workspace-tree', 'mode main']
+    f = ['layout floating tiling', 'mode main']
+    backspace = ['close-all-windows-but-current', 'mode main']
+
+    ctrl-shift-h = ['join-with left', 'mode main']
+    ctrl-shift-j = ['join-with down', 'mode main']
+    ctrl-shift-k = ['join-with up', 'mode main']
+    ctrl-shift-l = ['join-with right', 'mode main']
+
+# No workspace-to-monitor-force-assignment: workspaces move freely
+# (ctrl-n uses summon-workspace; ctrl-shift-tab moves a workspace across monitors).
+
+# Floating helpers — no workspace pinning (you place windows by hand / choose)
+[[on-window-detected]]
+    if.app-id = 'com.vsenderov.workspaces'
+    run = 'layout floating'
+    check-further-callbacks = false
+
+[[on-window-detected]]
+    if.app-id = 'com.keepersecurity.passwordmanager'
+    run = 'layout floating'
+    check-further-callbacks = false
+
+[[on-window-detected]]
+    if.app-id = 'com.apple.Notes'
+    run = 'layout floating'
+    check-further-callbacks = false
+
+[[on-window-detected]]
+    if.app-id = 'com.apple.Finder'
+    run = 'layout floating'
+    check-further-callbacks = false
+
+[[on-window-detected]]
+    if.app-id = 'org.zotero.zotero'
+    if.window-title-regex-substring = '(Quick Format|Citation|Preferences|Settings)'
+    run = 'layout floating'
+    check-further-callbacks = false

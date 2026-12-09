@@ -6,6 +6,11 @@
 #   VERSION=0.22.0-Beta ~/src/aerospace-cask-setup.sh     after rebasing dump-tree onto the new upstream tag
 #   ~/src/aerospace-cask-setup.sh --build-only            build, package and write the cask; do not touch brew installs
 #   ~/src/aerospace-cask-setup.sh --skip-build            reuse the zip in ~/src/aerospace-dist, rewrite the cask, switch over
+#   VERSION=0.22.0-Beta ~/src/aerospace-cask-setup.sh --publish
+#        build, publish the zip as a release of github.com/vsenderov/AeroSpace, bump the cask in
+#        github.com/vsenderov/homebrew-tap (publish-aerospace-release.sh, needs GH_TOKEN or gh), then install
+#        or upgrade vsenderov/tap/aerospace-patched on this Mac instead of using the local tap.
+#        Combine with --skip-build to publish a zip that is already built.
 #
 # Optional environment: VERSION (upstream version, default 0.21.3-Beta), BRANCH (default dump-tree),
 # CODESIGN_IDENTITY (default "-" = ad-hoc; a stable certificate keeps the Accessibility grant across updates).
@@ -29,11 +34,12 @@ unset NUKE_PATH
 step() { echo; echo "==> $*"; }
 warn() { echo "WARNING: $*" >&2; }
 
-build_only=0; skip_build=0
+build_only=0; skip_build=0; publish=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --build-only) build_only=1 ;;
         --skip-build) skip_build=1 ;;
+        --publish) publish=1 ;;
         --version) VERSION="$2"; shift ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
@@ -254,6 +260,39 @@ Rollback to the official build:
 EOF2
 }
 
+install_from_github_tap() {
+    step "4/5 Install or upgrade vsenderov/tap/$CASK"
+    trap 'echo; echo "FAILED. To go back to the official build: brew install --cask nikitabobko/tap/aerospace (if brew refuses: brew trust --tap nikitabobko/tap)"' ERR
+    brew tap | grep -qx vsenderov/tap || brew tap vsenderov/tap
+    git -C "$(brew --repository vsenderov/tap)" pull -q --ff-only || warn "could not refresh the vsenderov/tap checkout"
+    if brew trust --help >/dev/null 2>&1; then brew trust --tap vsenderov/tap || warn "brew trust --tap vsenderov/tap failed"; fi
+    osascript -e 'tell application "AeroSpace" to quit' >/dev/null 2>&1 || true
+    for _ in $(seq 1 20); do pgrep -x AeroSpace >/dev/null || break; sleep 0.5; done
+    if pgrep -x AeroSpace >/dev/null; then pkill -x AeroSpace || true; sleep 1; fi
+    if brew list --cask 2>/dev/null | grep -qx aerospace; then brew uninstall --cask nikitabobko/tap/aerospace; fi
+    local installed_from=""
+    if brew list --cask 2>/dev/null | grep -qx "$CASK"; then
+        installed_from="$(brew info --cask --json=v2 "$CASK" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin)['casks'][0].get('tap',''))" 2>/dev/null || true)"
+    fi
+    if [ -n "$installed_from" ] && [ "$installed_from" != "vsenderov/tap" ]; then
+        echo "removing $CASK from $installed_from"
+        brew uninstall --cask "$installed_from/$CASK"
+        installed_from=""
+    fi
+    if [ -z "$installed_from" ]; then brew install --cask "vsenderov/tap/$CASK"
+    else brew upgrade --cask "vsenderov/tap/$CASK" || echo "(already the newest version)"; fi
+    tccutil reset Accessibility bobko.aerospace >/dev/null 2>&1 || true
+    open -a /Applications/AeroSpace.app
+    echo ">>> Switch AeroSpace on again in System Settings > Privacy & Security > Accessibility."
+    for _ in $(seq 1 90); do aerospace list-workspaces --focused >/dev/null 2>&1 && break; sleep 2; done
+    trap - ERR
+    step "5/5 Check"
+    aerospace --version || true
+    aerospace dump-tree --help 2>&1 | head -2 || true
+    man -w aerospace-dump-tree || warn "man cannot find aerospace-dump-tree"
+    brew list --cask | grep -i aerospace || true
+}
+
 main() {
     echo "AeroSpace $VERSION + dump-tree  ->  cask $TAP/$CASK $CASK_VERSION"
     if [ "$skip_build" = 0 ]; then
@@ -266,7 +305,16 @@ main() {
         rm -rf "$DIST/stage" && mkdir -p "$DIST/stage" && ( cd "$DIST/stage" && unzip -q "$ZIP" )
         echo "reusing $ZIP"
     fi
-    switch_over
+    if [ "$publish" = 1 ]; then
+        step "3/5 Publish the release and bump the cask in vsenderov/homebrew-tap"
+        local pub; pub="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/publish-aerospace-release.sh"
+        [ -x "$pub" ] || pub="$HOME/src/workspaces/patched-aerospace/publish-aerospace-release.sh"
+        [ -x "$pub" ] || { echo "publish-aerospace-release.sh not found next to this script or in ~/src/workspaces/patched-aerospace"; exit 1; }
+        VERSION="$VERSION" ZIP="$ZIP" SRC="$SRC" "$pub"
+        [ "$build_only" = 1 ] || install_from_github_tap
+    else
+        switch_over
+    fi
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then main; fi

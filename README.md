@@ -2,7 +2,7 @@
 
 A small native macOS panel for [AeroSpace](https://github.com/nikitabobko/AeroSpace) workspaces,
 plus my complete AeroSpace configuration.
-Install the patched AeroSpace, run `./install.sh`, and the whole setup is back on a new Mac.
+Install the patched AeroSpace with Homebrew, run `./install.sh`, and the whole setup is back on a new Mac.
 
 The panel replaces text pickers for jumping between workspaces.
 It shows one card per non-empty workspace, in numeric order, with the monitor, a marker for the current workspace, app icons and the full window titles.
@@ -18,7 +18,8 @@ It is one Swift file (`main.swift`) with no dependencies, and AeroSpace stays in
 | `config/aerospace/aerospace.toml` | My AeroSpace configuration |
 | `config/aerospace/scripts/` | Shell scripts that the configuration calls (pickers, new workspace, empty monitor click) |
 | `config/karabiner/karabiner.json` | Optional keyboard remapping (swaps the left Cmd and Option keys) |
-| `patched-aerospace/aerospace-cask-setup.sh` | Builds my patched AeroSpace and installs it through a local Homebrew tap |
+| `patched-aerospace/aerospace-cask-setup.sh` | Builds my patched AeroSpace from source; installs it through a local tap, or publishes it with `--publish` |
+| `patched-aerospace/publish-aerospace-release.sh` | Uploads a built zip as a release of my fork and bumps the cask in my Homebrew tap |
 | `install.sh` | Puts the configuration in place and builds the app |
 
 ## Commands
@@ -73,14 +74,37 @@ Workspaces are sorted numbers first (numerically), then names (alphabetically).
 ## Patched AeroSpace (dump-tree)
 
 AeroSpace has no way to read back the layout of a workspace, so a rename cannot rebuild it.
-My patch adds one read-only command, `aerospace dump-tree`, which prints a workspace tree: nesting, orientation, layout, sizes, focus order and fullscreen state.
+My patch adds one read-only command, `aerospace dump-tree`,
+which prints a workspace tree: nesting, orientation, layout, sizes, focus order and fullscreen state.
 Workspaces replays that dump under the new name.
-The patch is a single commit on top of the 0.21.3-Beta release tag.
-It lives on the `dump-tree` branch of my fork: <https://github.com/vsenderov/AeroSpace/tree/dump-tree>.
+The patch is a single commit on top of an upstream release tag,
+on the `dump-tree` branch of my fork: <https://github.com/vsenderov/AeroSpace/tree/dump-tree>.
 It also adds a man page, `aerospace-dump-tree(1)`.
 
-Today the patched build is installed as follows.
-The steps assume Homebrew and full Xcode (the AeroSpace build needs it).
+### Install on a new Mac
+
+The patched build is published as a release of the fork
+and installed from my Homebrew tap, <https://github.com/vsenderov/homebrew-tap>:
+
+```sh
+brew tap vsenderov/tap
+brew trust --tap vsenderov/tap        # Homebrew 7 only loads casks from third-party taps you trust
+brew uninstall --cask nikitabobko/tap/aerospace 2>/dev/null   # the official cask conflicts with it
+brew install --cask vsenderov/tap/aerospace-patched
+```
+
+Then switch AeroSpace on in System Settings, Privacy & Security, Accessibility.
+The build is ad-hoc signed and Apple silicon only,
+and macOS treats every ad-hoc signed build as a new app,
+so the switch is needed again after each update.
+Continue with [Install](#install) below.
+
+Updating the installed build is `brew update && brew upgrade --cask vsenderov/tap/aerospace-patched`.
+
+### Build a new version (when upstream releases)
+
+The checkout lives in `~/src/AeroSpace`, with my fork as `origin`
+and the official repository as the remote named `upstream`:
 
 ```sh
 mkdir -p ~/src && cd ~/src
@@ -89,18 +113,45 @@ cd AeroSpace
 git remote add upstream https://github.com/nikitabobko/AeroSpace.git
 git fetch upstream --tags
 git checkout dump-tree
-cp /path/to/this/repo/patched-aerospace/aerospace-cask-setup.sh ~/src/
-~/src/aerospace-cask-setup.sh
 ```
 
-The script builds the app, the command line tool, the man pages and the shell completions.
-It then writes a local Homebrew tap (`vsenderov/local`) with a cask named `aerospace-patched`, removes the official cask and installs the patched one.
-Afterwards you have to switch AeroSpace on again in System Settings, Privacy & Security, Accessibility, because macOS treats every ad-hoc signed build as a new app.
+An older checkout that was cloned from the official repository is fixed with
+`git -C ~/src/AeroSpace remote rename origin upstream`
+and `git -C ~/src/AeroSpace remote add origin https://github.com/vsenderov/AeroSpace.git`.
 
-**This is not yet reproducible with a plain `brew install`.**
-The tap is created on the machine itself and its cask points at a zip file on the local disk (`file://`), so a new Mac must build the zip first.
-A GitHub-hosted tap with a release zip would fix that and is the planned follow-up.
-Until then, updating means rebasing the `dump-tree` branch on the new upstream tag and running the script again with `VERSION=<new version>`.
+To move the patch to a new upstream release, rebase and publish:
+
+```sh
+cd ~/src/AeroSpace
+git fetch upstream --tags
+git checkout dump-tree
+git rebase v0.22.0-Beta                 # resolve conflicts if there are any
+VERSION=0.22.0-Beta ~/src/workspaces/patched-aerospace/aerospace-cask-setup.sh --publish
+```
+
+The script needs full Xcode and Homebrew.
+It builds the app, the command line tool, the man pages and the shell completions,
+packages them like an upstream release (`AeroSpace-v<version>-dumptree.zip`),
+and with `--publish` runs `publish-aerospace-release.sh`:
+it pushes the tag `v<version>-dumptree` to the fork,
+creates the release with the zip,
+and commits the new version and sha256 to the cask in the tap.
+It needs a GitHub token with push access to both repositories,
+in `GH_TOKEN` or through `gh auth login`.
+Then it upgrades the cask on this Mac.
+The rebased `dump-tree` branch itself is not pushed, because that would need a force push;
+the release tag marks the patched commit.
+
+Without `--publish` the script keeps everything on the machine:
+it writes a local tap (`vsenderov/local`) whose cask points at the zip on disk.
+That is useful for trying a build before publishing it.
+
+### Roll back to the official build
+
+```sh
+brew uninstall --cask vsenderov/tap/aerospace-patched
+brew install --cask nikitabobko/tap/aerospace
+```
 
 Without the patch everything else works, and the rename falls back to a plain move of the windows.
 

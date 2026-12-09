@@ -20,18 +20,43 @@ let aerospacePath: String = {
     return cands.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/opt/homebrew/bin/aerospace"
 }()
 
+/// Every aerospace call is logged (args, exit code, stderr) to ~/Library/Logs/Workspaces.log.
+let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Workspaces.log")
+let logLock = NSLock()
+func log(_ line: String) {
+    let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withInternetDateTime, .withFractionalSeconds])
+    let data = Data("\(stamp) [\(ProcessInfo.processInfo.processIdentifier)] \(line)\n".utf8)
+    logLock.lock(); defer { logLock.unlock() }
+    if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(data); try? h.close() }
+    else { try? data.write(to: logURL) }
+}
+
 @discardableResult
 func aerospace(_ args: [String]) -> Data {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: aerospacePath)
     p.arguments = args
-    let out = Pipe()
+    let out = Pipe(), err = Pipe()
     p.standardOutput = out
-    p.standardError = FileHandle.nullDevice
-    do { try p.run() } catch { return Data() }
+    p.standardError = err
+    do { try p.run() } catch { log("aerospace \(args.joined(separator: " ")) -> launch failed: \(error)"); return Data() }
     let d = out.fileHandleForReading.readDataToEndOfFile()
+    let e = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     p.waitUntilExit()
+    let shown = args.first?.hasPrefix("list-") == true ? Array(args.prefix(3)) : args   // keep read calls short
+    log("aerospace \(shown.joined(separator: " ")) -> exit \(p.terminationStatus), \(d.count) B out" + (e.isEmpty ? "" : ", stderr: \(e.prefix(300))"))
+    if p.terminationStatus != 0 && !e.isEmpty { FileHandle.standardError.write(Data("aerospace: \(e)\n".utf8)) }
     return d
+}
+
+/// Set before acting: hiding the panel resigns key, and the resign handlers must not quit mid-action.
+var acting = false
+
+func goTo(_ target: String) { aerospace(["workspace", target]) }
+func sendTo(_ target: String, _ focused: Win?) -> Bool {
+    guard let f = focused else { log("send: no focused window"); return false }
+    aerospace(["move-node-to-workspace", "--window-id", String(f.id), target])
+    return true
 }
 
 func jsonList(_ d: Data) -> [[String: Any]] { ((try? JSONSerialization.jsonObject(with: d)) as? [[String: Any]]) ?? [] }
@@ -214,14 +239,10 @@ final class Overview: NSView {
     func commit() {
         let target: String
         if let s = sel { target = spaces[s].name } else if !typed.isEmpty { target = typed } else { NSSound.beep(); return }
-        if send {
-            guard let f = model.focused else { NSSound.beep(); return }
-            window?.orderOut(nil)
-            aerospace(["move-node-to-workspace", "--window-id", String(f.id), "--", target])
-        } else {
-            window?.orderOut(nil)
-            aerospace(["workspace", "--", target])
-        }
+        if send && model.focused == nil { NSSound.beep(); return }
+        acting = true
+        window?.orderOut(nil)
+        if send { _ = sendTo(target, model.focused) } else { goTo(target) }
         exit(0)
     }
     func move(_ d: Int) {
@@ -437,6 +458,7 @@ final class RenameView: NSView {
         if name == old { return "" }
         if old.isEmpty { return "Could not read the current workspace" }
         if ["next", "prev", "focused"].contains(name.lowercased()) { return "“\(name)” is reserved by AeroSpace" }
+        if name.hasPrefix("-") { return "A name can't start with “-”" }
         if model.allNames.contains(where: { $0 != old && $0.caseInsensitiveCompare(name) == .orderedSame }) {
             return "Workspace “\(name)” already exists. Pick another name."
         }
@@ -449,10 +471,12 @@ final class RenameView: NSView {
         case nil: break
         }
         let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        acting = true
         window?.orderOut(nil)
         let ws = windows
-        for w in ws { aerospace(["move-node-to-workspace", "--window-id", String(w.id), "--", name]) }
-        aerospace(["workspace", "--", name])   // with no windows this just creates/switches to the new name
+        log("rename \(old) -> \(name): \(ws.count) window(s) \(ws.map { String($0.id) }.joined(separator: ","))")
+        for w in ws { aerospace(["move-node-to-workspace", "--window-id", String(w.id), name]) }
+        aerospace(["workspace", name])   // with no windows this just creates/switches to the new name
         if let f = model.focused, ws.contains(where: { $0.id == f.id }) { aerospace(["focus", "--window-id", String(f.id)]) }
         exit(0)
     }
@@ -530,8 +554,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
-    func applicationDidResignActive(_ n: Notification) { exit(0) }
-    func windowDidResignKey(_ n: Notification) { exit(0) }
+    func applicationDidResignActive(_ n: Notification) { if !acting { exit(0) } }
+    func windowDidResignKey(_ n: Notification) { if !acting { exit(0) } }
 }
 
 func pickScreen(_ name: String?) -> NSScreen {
@@ -555,7 +579,20 @@ func roundedMask(_ radius: CGFloat) -> NSImage {
 let args = Array(CommandLine.arguments.dropFirst())
 let sendMode = args.contains("send"), renameMode = args.contains("rename")
 let t0 = Date()
-var model = loadModel(names: renameMode || args.contains("--dump"))
+var model = loadModel(names: renameMode || args.contains("--dump") || args.contains("--rename-to"))
+
+// Non-interactive test hooks that run the same action code as Enter.
+func flagValue(_ f: String) -> String? { args.firstIndex(of: f).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } }
+if let name = flagValue("--rename-to") {
+    if model.allNames.isEmpty { model = loadModel(names: true) }
+    let r = RenameView(model: model)
+    r.text = name; r.allSelected = false
+    if let p = r.problem(), !p.isEmpty { print("rename refused: \(p)"); exit(1) }
+    print("rename \(r.old) -> \(name.trimmingCharacters(in: .whitespaces)) (\(r.windows.count) windows)")
+    r.commit()
+}
+if let t = flagValue("--go-to") { goTo(t); exit(0) }
+if let t = flagValue("--send-to") { exit(sendTo(t, model.focused) ? 0 : 1) }
 
 if args.contains("--dump") {
     let ms = Int(Date().timeIntervalSince(t0) * 1000)

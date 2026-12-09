@@ -225,3 +225,7 @@ All scripts live in `config/aerospace/scripts/` and share `lib.sh` (a PATH that 
 `python3 tests/replay_sim.py /path/to/Workspaces [iterations] [seed]` feeds the plans that the Swift planner prints for random trees into a model of AeroSpace's tree commands, and checks that the rebuilt tree equals the original.
 It needs a built `Workspaces` binary, so it runs on macOS.
 The rest of the app is checked by running it against a live AeroSpace.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

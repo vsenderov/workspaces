@@ -206,7 +206,9 @@ final class Overview: NSView {
     var typed = "", search = "", numActive = true
     var sel: Int?
     var cols = 1, rowsPerCard = 3
-    var cards: [NSRect] = []
+    var cards: [NSRect] = []            // card rect per workspace index (.zero while hidden by the filter)
+    var slots: [NSRect] = []            // the grid positions; visible cards fill them from the first one
+    var visible: [Int] = []             // workspace indices shown, in order
     var snapshotBackground = false
     var subH: CGFloat { send ? 26 : 0 }
     var gridTop: CGFloat { pad + headerH + subH + 16 }
@@ -242,6 +244,7 @@ final class Overview: NSView {
         cards = spaces.indices.map { i in
             NSRect(x: x0 + CGFloat(i % cols) * (cardW + gap), y: gridTop + CGFloat(i / cols) * (cardH(r) + gap), width: cardW, height: cardH(r))
         }
+        slots = cards; visible = Array(spaces.indices)
         sel = currentIndex ?? (spaces.isEmpty ? nil : 0)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -271,9 +274,13 @@ final class Overview: NSView {
         return s.windows.filter(hit) + s.windows.filter { !hit($0) }
     }
     func refilter() {
+        // Typing hides workspaces that do not match; the rest reflow into the first grid slots.
+        visible = filtering ? spaces.indices.filter { matches(spaces[$0]) } : Array(spaces.indices)
+        cards = [NSRect](repeating: .zero, count: spaces.count)
+        for (k, i) in visible.enumerated() where k < slots.count { cards[i] = slots[k] }
         if !filtering { sel = currentIndex ?? (spaces.isEmpty ? nil : 0) }
         else {
-            let m = spaces.indices.filter { matches(spaces[$0]) }
+            let m = visible
             sel = m.first { spaces[$0].name == typed }          // exact number beats prefix
                 ?? m.first { nameMatches(spaces[$0]) }         // then a workspace whose name matches the search
                 ?? m.first                                     // then one that matches only through a window
@@ -303,14 +310,14 @@ final class Overview: NSView {
         exit(0)
     }
     func move(_ d: Int) {
-        guard !spaces.isEmpty else { return }
-        guard let s = sel else { sel = 0; needsDisplay = true; return }
+        guard !visible.isEmpty else { return }
+        guard let cur = sel, let p = visible.firstIndex(of: cur) else { sel = visible[0]; needsDisplay = true; return }
         if d == 1 || d == -1 {
-            sel = min(max(s + d, 0), spaces.count - 1)
-        } else if s + d >= 0 && s + d < spaces.count {
-            sel = s + d
-        } else if d > 0 && s / cols < (spaces.count - 1) / cols {
-            sel = spaces.count - 1   // down into a shorter last row
+            sel = visible[min(max(p + d, 0), visible.count - 1)]
+        } else if p + d >= 0 && p + d < visible.count {
+            sel = visible[p + d]
+        } else if d > 0 && p / cols < (visible.count - 1) / cols {
+            sel = visible[visible.count - 1]   // down into a shorter last row
         }
         needsDisplay = true
     }
@@ -351,7 +358,7 @@ final class Overview: NSView {
         if snapshotBackground { fill(bounds, 18, rgb(40, 40, 46)) }
         stroke(bounds.insetBy(dx: 0.5, dy: 0.5), 18, NSColor(white: 1, alpha: 0.16), 1)
         drawHeader()
-        for i in spaces.indices where cards[i].intersects(dirty) { drawCard(i) }
+        for i in visible where cards[i].intersects(dirty) { drawCard(i) }
         drawFooter()
     }
 
@@ -408,17 +415,12 @@ final class Overview: NSView {
 
     func drawCard(_ i: Int) {
         let s = spaces[i], r = cards[i]
-        let selected = sel == i, hit = filtering && matches(s)
-        let dim = filtering && !hit && !selected
+        let selected = sel == i   // while filtering only matching cards are drawn, so no match tint or dimming
         NSGraphicsContext.saveGraphicsState()
-        if dim { NSGraphicsContext.current?.cgContext.setAlpha(0.38) }
         if selected {
             stroke(r.insetBy(dx: -3, dy: -3), 16, accent.withAlphaComponent(0.22), 4)
             fill(r, 13, accent.withAlphaComponent(0.24))
             stroke(r.insetBy(dx: 1, dy: 1), 12, accent, 2)
-        } else if hit {
-            fill(r, 13, accent.withAlphaComponent(0.10))
-            stroke(r.insetBy(dx: 0.5, dy: 0.5), 13, accent.withAlphaComponent(0.45), 1)
         } else {
             fill(r, 13, NSColor(white: 1, alpha: 0.055))
             stroke(r.insetBy(dx: 0.5, dy: 0.5), 13, NSColor(white: 1, alpha: 0.07), 1)

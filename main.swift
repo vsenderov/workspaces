@@ -1,10 +1,11 @@
 // Workspaces: a native overview panel for AeroSpace workspaces, bound to ctrl+d / ctrl+shift+d.
 //   Workspaces go      pick a workspace and jump there (aerospace workspace N)
 //   Workspaces send    pick a workspace and move the focused window there (stays here)
+//   Workspaces windows pick a window (current workspace until you type, then all) and focus it (ctrl+s)
 //   Workspaces rename  rename the current workspace (moves its windows to the new name, keeping the layout)
 //   Workspaces replay OLD NEW   what rename runs detached: rebuild OLD's exact tree under the name NEW
 //   Workspaces --dump  print the parsed workspace model and exit
-//   Workspaces --snapshot out.png [send|rename] [type=17] [enter] [fake=name]   render the panel to a PNG and exit
+//   Workspaces --snapshot out.png [send|rename|windows] [type=17] [enter] [fake=name]   render the panel to a PNG and exit
 // Data comes from three parallel aerospace CLI calls (JSON output, so titles survive intact).
 import AppKit
 import UniformTypeIdentifiers
@@ -12,8 +13,9 @@ import UniformTypeIdentifiers
 // MARK: - Model
 
 struct Win { let id: Int; let app: String; let bundle: String; let title: String }
+struct WinWS { let win: Win; let ws: String }
 struct Space { let name: String; let monitor: String; var windows: [Win] }
-struct Model { var spaces: [Space] = []; var current: String?; var currentMonitor: String?; var focused: Win?; var allNames: [String] = [] }
+struct Model { var spaces: [Space] = []; var current: String?; var currentMonitor: String?; var focused: Win?; var allNames: [String] = []; var flat: [WinWS] = [] }
 
 let aerospacePath: String = {
     let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
@@ -119,12 +121,15 @@ func loadModel(names: Bool = false) -> Model {
         let d = aerospace(calls[i]); lock.lock(); res[i] = d; lock.unlock()
     }
     var byName: [String: Space] = [:]
+    var flat: [WinWS] = []   // every window in list-windows order (the window picker)
     for o in jsonList(res[0]) {
         let ws = str(o, "workspace")
         if ws.isEmpty { continue }
         byName[ws, default: Space(name: ws, monitor: str(o, "monitor-name"), windows: [])].windows.append(win(o))
+        flat.append(WinWS(win: win(o), ws: ws))
     }
     var m = Model()
+    m.flat = flat
     m.spaces = byName.values.sorted { a, b in   // numeric order, non-numeric names after
         switch (Int(a.name), Int(b.name)) {
         case let (x?, y?): return x < y
@@ -252,11 +257,26 @@ final class Overview: NSView {
                 s.windows.contains { $0.app.range(of: term, options: opts) != nil || $0.title.range(of: term, options: opts) != nil }
         }
     }
+    /// True when every search term is part of the workspace name (a name match beats a window-title match).
+    func nameMatches(_ s: Space) -> Bool {
+        let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        return !search.isEmpty && search.split(separator: " ").allSatisfy { s.name.range(of: $0, options: opts) != nil }
+    }
+    /// Windows of `s` for display: while a text search is active, the ones whose app or title match come first.
+    func shownWindows(_ s: Space) -> [Win] {
+        let terms = search.split(separator: " ")
+        if terms.isEmpty { return s.windows }
+        let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        func hit(_ w: Win) -> Bool { terms.contains { w.app.range(of: $0, options: opts) != nil || w.title.range(of: $0, options: opts) != nil } }
+        return s.windows.filter(hit) + s.windows.filter { !hit($0) }
+    }
     func refilter() {
         if !filtering { sel = currentIndex ?? (spaces.isEmpty ? nil : 0) }
         else {
             let m = spaces.indices.filter { matches(spaces[$0]) }
-            sel = m.first { spaces[$0].name == typed } ?? m.first   // exact number beats prefix
+            sel = m.first { spaces[$0].name == typed }          // exact number beats prefix
+                ?? m.first { nameMatches(spaces[$0]) }         // then a workspace whose name matches the search
+                ?? m.first                                     // then one that matches only through a window
         }
         needsDisplay = true
     }
@@ -412,14 +432,15 @@ final class Overview: NSView {
         if !typed.isEmpty && s.name.hasPrefix(typed) { num.addAttribute(.foregroundColor, value: accentText, range: NSRange(location: 0, length: typed.utf16.count)) }
         num.draw(with: NSRect(x: r.minX + 12, y: r.minY + (s.name.count > 3 ? 12 : 6), width: mon.minX - r.minX - 18, height: 44), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
         // window rows
-        let over = s.windows.count > rowsPerCard
-        let shown = over ? (rowsPerCard > 1 ? Array(s.windows.prefix(rowsPerCard - 1)) : [s.windows[0]]) : s.windows
+        let wins = shownWindows(s)
+        let over = wins.count > rowsPerCard
+        let shown = over ? (rowsPerCard > 1 ? Array(wins.prefix(rowsPerCard - 1)) : [wins[0]]) : wins
         var y = r.minY + cardHead
         let tx = r.minX + 43, tw = r.width - 55
         for (k, w) in shown.enumerated() {
             drawIcon(w.bundle, NSRect(x: r.minX + 12, y: y + 1, width: 22, height: 22))
             var app = w.app
-            if over && rowsPerCard == 1 && k == 0 { app += "  +\(s.windows.count - 1)" }
+            if over && rowsPerCard == 1 && k == 0 { app += "  +\(wins.count - 1)" }
             put(app, .systemFont(ofSize: 12.5, weight: .semibold), primary, NSRect(x: tx, y: y, width: tw, height: 17))
             let title = w.title == w.app ? "" : w.title   // "Beeper — Beeper" says nothing twice
             if title.isEmpty { y += 30; continue }      // compact row when there is no title
@@ -427,7 +448,7 @@ final class Overview: NSView {
             y += rowH
         }
         if over && rowsPerCard > 1 {
-            let rest = s.windows.dropFirst(rowsPerCard - 1)
+            let rest = wins.dropFirst(rowsPerCard - 1)
             var apps: [String] = []
             for w in rest where !apps.contains(w.app) { apps.append(w.app) }
             put("+\(rest.count) more", .systemFont(ofSize: 12, weight: .semibold), tertiary, NSRect(x: r.minX + 12, y: y + 2, width: r.width - 24, height: 16))
@@ -574,6 +595,267 @@ final class RenameView: NSView {
             x += kw + 17
             x += put(label, lf, tertiary, x: x, midY: fm) + 20
         }
+    }
+}
+
+// MARK: - Window picker (ctrl+s)
+//
+// `Workspaces windows`: before any typing it lists only the current workspace's windows; typing searches
+// every window on every workspace. Order is most recently focused first, from the history file that
+// record-focus.sh writes (same order as ordered_windows in ~/.config/aerospace/scripts/lib.sh); windows
+// never seen follow in list-windows order. Enter / click focuses the window (aerospace focus --window-id),
+// exactly what focus-window.sh did.
+
+func bootTime() -> Int? {
+    var tv = timeval(), size = MemoryLayout<timeval>.size
+    guard sysctlbyname("kern.boottime", &tv, &size, nil, 0) == 0 else { return nil }
+    return Int(tv.tv_sec)
+}
+
+/// Window ids from the focus history, newest first. Read-only. Ignored when its .boot marker is from an
+/// earlier boot (window ids restart after a reboot), like lib.sh does.
+func focusHistory() -> [Int] {
+    let path = ProcessInfo.processInfo.environment["AEROSPACE_FOCUS_HISTORY"] ?? (NSHomeDirectory() + "/.cache/aerospace/focus-history")
+    if let mark = try? String(contentsOfFile: path + ".boot", encoding: .utf8), let b = bootTime(),
+       let m = Int(mark.trimmingCharacters(in: .whitespacesAndNewlines)), m != b { return [] }
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+    var seen = Set<Int>(), ids: [Int] = []
+    for l in text.split(separator: "\n") { if let id = Int(l.trimmingCharacters(in: .whitespaces)), seen.insert(id).inserted { ids.append(id) } }
+    return ids
+}
+
+/// History windows first (newest first), then the rest in list-windows order.
+func mruOrder(_ flat: [WinWS], _ hist: [Int]) -> [WinWS] {
+    var first: [Int: Int] = [:]
+    for (i, w) in flat.enumerated() where first[w.win.id] == nil { first[w.win.id] = i }
+    var out: [WinWS] = [], placed = Set<Int>()
+    for id in hist { if let i = first[id] { out.append(flat[i]); placed.insert(i) } }
+    for i in flat.indices where !placed.contains(i) { out.append(flat[i]) }
+    return out
+}
+
+func fold(_ s: String) -> String { s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil) }
+/// Shortest stretch of `h` that holds the characters of `n` in order, or nil.
+func fuzzySpan(_ n: [Character], _ h: [Character]) -> Int? {
+    guard let c0 = n.first else { return 0 }
+    var best: Int?
+    for s in h.indices where h[s] == c0 {
+        var k = 1, e = s
+        while k < n.count, e + 1 < h.count { e += 1; if h[e] == n[k] { k += 1 } }
+        if k == n.count { let span = (n.count == 1 ? s : e) - s + 1; if best == nil || span < best! { best = span } } else { break }
+    }
+    return best
+}
+/// nil = no match. 0 = every term starts a word, 1 = every term is a substring,
+/// 2 = some term only matches fuzzily but tightly (e.g. "sbl" in "Sublime"), 3 = loose fuzzy match.
+func matchScore(_ hay: String, _ terms: [String]) -> Int? {
+    var worst = 0
+    for t in terms {
+        if let r = hay.range(of: t) {
+            let startsWord = r.lowerBound == hay.startIndex || { let p = hay[hay.index(before: r.lowerBound)]; return !(p.isLetter || p.isNumber) }()
+            worst = max(worst, startsWord ? 0 : 1)
+        } else if let span = fuzzySpan(Array(t), Array(hay)) { worst = max(worst, span <= 2 * t.count ? 2 : 3) } else { return nil }
+    }
+    return worst
+}
+
+let pickRowH: CGFloat = 44
+
+final class WindowPicker: NSView {
+    let model: Model, all: [WinWS], local: [WinWS], rows: Int
+    var search = "", sel: Int?, top = 0, shown: [WinWS] = [], scrollAcc: CGFloat = 0
+    var snapshotBackground = false
+    var listTop: CGFloat { pad + headerH + 36 }
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+
+    init(model: Model, area: NSSize) {
+        self.model = model
+        all = mruOrder(model.flat, focusHistory())
+        local = all.filter { $0.ws == model.current }
+        let chrome = pad + headerH + 36 + 14 + footerH + 14
+        rows = max(4, min(12, Int((area.height * 0.8 - chrome) / pickRowH)))
+        super.init(frame: NSRect(x: 0, y: 0, width: min(780, area.width * 0.94), height: chrome + CGFloat(rows) * pickRowH))
+        refilter()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func refilter() {
+        let terms = fold(search).split(separator: " ").map(String.init)
+        if terms.isEmpty { shown = local }
+        else {
+            var hits: [(score: Int, i: Int)] = []
+            for (i, w) in all.enumerated() { if let s = matchScore(fold("\(w.win.app) \(w.win.title) \(w.ws)"), terms) { hits.append((s, i)) } }
+            shown = hits.sorted { ($0.score, $0.i) < ($1.score, $1.i) }.map { all[$0.i] }
+        }
+        sel = shown.isEmpty ? nil : 0; top = 0
+        needsDisplay = true
+    }
+    func insert(_ chars: String) {
+        for ch in chars {
+            let bad = ch.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || (0xF700...0xF8FF).contains($0.value) }
+            if bad || (ch == " " && search.isEmpty) { continue }
+            search.append(ch)
+        }
+        refilter()
+    }
+
+    func quit() { window?.orderOut(nil); exit(0) }
+    func commit() {
+        guard let s = sel, s < shown.count else { NSSound.beep(); return }
+        acting = true
+        aerospaceDetached(["focus", "--window-id", String(shown[s].win.id)])
+        exit(0)
+    }
+    func move(_ d: Int) {
+        guard !shown.isEmpty else { return }
+        let s = min(max((sel ?? -1) + d, 0), shown.count - 1)
+        sel = s
+        if s < top { top = s } else if s >= top + rows { top = s - rows + 1 }
+        needsDisplay = true
+    }
+
+    override func keyDown(with e: NSEvent) {
+        let f = e.modifierFlags.intersection(.deviceIndependentFlagsMask), ch = e.charactersIgnoringModifiers ?? ""
+        if f.contains(.command) {
+            if ["q", "w", "."].contains(ch) { quit() }
+            if ch == "v", let p = NSPasteboard.general.string(forType: .string) { insert(p) }
+            return
+        }
+        if f.contains(.control) {
+            switch ch {
+            case "n": move(1)
+            case "p": move(-1)
+            case "u": search = ""; refilter()
+            case "c", "g", "[": quit()
+            default: break
+            }
+            return
+        }
+        switch e.keyCode {
+        case 53: quit()
+        case 36, 76: commit()
+        case 125: move(1)
+        case 126: move(-1)
+        case 121: move(rows)
+        case 116: move(-rows)
+        case 115: move(-shown.count)
+        case 119: move(shown.count)
+        case 51, 117:
+            if f.contains(.option) { search = "" } else if !search.isEmpty { search.removeLast() }
+            refilter()
+        case 123, 124, 48: break
+        default: insert(e.characters ?? "")
+        }
+    }
+    func rowRect(_ k: Int) -> NSRect { NSRect(x: pad - 6, y: listTop + CGFloat(k) * pickRowH, width: bounds.width - 2 * pad + 12, height: pickRowH - 4) }
+    override func mouseDown(with e: NSEvent) {
+        let p = convert(e.locationInWindow, from: nil)
+        for k in 0..<rows where top + k < shown.count && rowRect(k).contains(p) { sel = top + k; display(); commit() }
+    }
+    override func scrollWheel(with e: NSEvent) {
+        scrollAcc += e.hasPreciseScrollingDeltas ? e.scrollingDeltaY : e.scrollingDeltaY * 20
+        let maxTop = max(0, shown.count - rows)
+        while scrollAcc >= 20 { scrollAcc -= 20; top = max(top - 1, 0) }
+        while scrollAcc <= -20 { scrollAcc += 20; top = min(top + 1, maxTop) }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirty: NSRect) {
+        if snapshotBackground { fill(bounds, 18, rgb(40, 40, 46)) }
+        stroke(bounds.insetBy(dx: 0.5, dy: 0.5), 18, NSColor(white: 1, alpha: 0.16), 1)
+        drawHeader(); drawList(); drawFooter()
+    }
+
+    func drawHeader() {
+        let mid = pad + headerH / 2
+        var x = pad
+        x += put("Go to window", .systemFont(ofSize: 15, weight: .semibold), primary, x: x, midY: mid) + 8
+        x += put("ctrl+s", .systemFont(ofSize: 13), tertiary, x: x, midY: mid) + 22
+        let sr = NSRect(x: x, y: pad, width: bounds.width - pad - x, height: headerH)
+        stroke(sr.insetBy(dx: -2, dy: -2), 11, accent.withAlphaComponent(0.25), 3)
+        fill(sr, 9, NSColor(white: 0, alpha: 0.3))
+        stroke(sr.insetBy(dx: 0.75, dy: 0.75), 9, accent, 1.5)
+        if let glass = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium).applying(.init(paletteColors: [tertiary]))) {
+            glass.draw(in: NSRect(x: sr.minX + 11, y: sr.midY - glass.size.height / 2, width: glass.size.width, height: glass.size.height),
+                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        let sf = NSFont.systemFont(ofSize: 14)
+        var cx = sr.minX + 31
+        if search.isEmpty { put("Type to search all workspaces…", sf, NSColor(white: 1, alpha: 0.38), x: sr.minX + 32, midY: sr.midY) }
+        else { cx = sr.minX + 33 + put(search, sf, primary, x: sr.minX + 32, midY: sr.midY, maxW: sr.width - 44) }
+        accent.setFill(); NSRect(x: cx, y: sr.minY + 8, width: 2, height: 18).fill()
+
+        let y = pad + headerH + 18
+        let bf = NSFont.systemFont(ofSize: 12.5, weight: .semibold), lf = NSFont.systemFont(ofSize: 12.5)
+        var sx = pad
+        if search.isEmpty {
+            sx += put("Workspace \(model.current ?? "?")", bf, secondary, x: sx, midY: y) + 6
+            put("· \(local.count) window\(local.count == 1 ? "" : "s") · type to search all \(all.count)", lf, tertiary, x: sx, midY: y)
+        } else {
+            sx += put("All workspaces", bf, secondary, x: sx, midY: y) + 6
+            put("· \(shown.count) of \(all.count) match", lf, tertiary, x: sx, midY: y)
+        }
+    }
+
+    func drawList() {
+        if shown.isEmpty {
+            let msg = search.isEmpty ? "No windows on workspace \(model.current ?? "?") — type to search all \(all.count)" : "No window matches “\(search)”"
+            put(msg, .systemFont(ofSize: 13), tertiary, x: pad + 4, midY: listTop + pickRowH / 2)
+            return
+        }
+        for k in 0..<rows {
+            let i = top + k
+            guard i < shown.count else { break }
+            let w = shown[i], r = rowRect(k)
+            if sel == i {
+                fill(r, 10, accent.withAlphaComponent(0.24))
+                stroke(r.insetBy(dx: 0.75, dy: 0.75), 10, accent, 1.5)
+            } else {
+                fill(r, 10, NSColor(white: 1, alpha: 0.045))
+            }
+            drawIcon(w.win.bundle, NSRect(x: r.minX + 10, y: r.midY - 12, width: 24, height: 24))
+            var right = r.maxX - 10
+            let by = r.midY - 8.5
+            if !search.isEmpty {
+                let cur = w.ws == model.current
+                right = badge(cur ? "● \(w.ws)" : w.ws, right: right, y: by, fg: cur ? green : NSColor(white: 1, alpha: 0.7),
+                              bg: cur ? greenBG : NSColor(white: 1, alpha: 0.1), maxW: 140).minX - 6
+            }
+            if w.win.id == model.focused?.id {
+                right = badge("focused", right: right, y: by, fg: accentText, bg: accent.withAlphaComponent(0.18), maxW: 80).minX - 6
+            }
+            let tx = r.minX + 44
+            let aw = put(w.win.app, .systemFont(ofSize: 13, weight: .semibold), primary, x: tx, midY: r.midY, maxW: 200)
+            let title = w.win.title == w.win.app ? "" : w.win.title
+            if !title.isEmpty, right - 8 - (tx + aw + 10) > 20 {
+                put(title, .systemFont(ofSize: 12.5), secondary, x: tx + aw + 10, midY: r.midY, maxW: right - 8 - (tx + aw + 10))
+            }
+        }
+        if shown.count > rows {   // scroll indicator
+            let h = CGFloat(rows) * pickRowH - 4
+            let th = max(24, h * CGFloat(rows) / CGFloat(shown.count))
+            let ty = listTop + (h - th) * CGFloat(top) / CGFloat(max(1, shown.count - rows))
+            fill(NSRect(x: bounds.width - 9, y: ty, width: 3, height: th), 1.5, NSColor(white: 1, alpha: 0.25))
+        }
+    }
+
+    func drawFooter() {
+        let mid = bounds.height - 14 - footerH / 2
+        let kf = NSFont.systemFont(ofSize: 11), lf = NSFont.systemFont(ofSize: 12)
+        var x = pad
+        for (k, label) in [("a–z", "search all"), ("↑ ↓", "move"), ("↵", "focus"), ("click", "focus"), ("esc", "cancel")] {
+            let kw = ceil(NSAttributedString(string: k, attributes: attrs(kf, primary)).size().width)
+            fill(NSRect(x: x, y: mid - 8, width: kw + 12, height: 16), 5, NSColor(white: 1, alpha: 0.12))
+            put(k, kf, NSColor(white: 1, alpha: 0.8), x: x + 6, midY: mid)
+            x += kw + 17
+            x += put(label, lf, tertiary, x: x, midY: mid) + 20
+        }
+        let status = sel.map { "\($0 + 1) / \(shown.count)" } ?? ""
+        let sw = ceil(NSAttributedString(string: status, attributes: attrs(lf, tertiary)).size().width)
+        put(status, lf, tertiary, x: max(x, bounds.width - pad - sw), midY: mid, maxW: sw)
     }
 }
 
@@ -902,7 +1184,7 @@ func runReplay(_ a: [String]) -> Never {
 
 let args = Array(CommandLine.arguments.dropFirst())
 if args.first == "replay" { runReplay(Array(args.dropFirst())) }   // headless: never touches NSApplication
-let sendMode = args.contains("send"), renameMode = args.contains("rename")
+let sendMode = args.contains("send"), renameMode = args.contains("rename"), windowsMode = args.contains("windows")
 let t0 = Date()
 var model = loadModel(names: renameMode || args.contains("--dump") || args.contains("--rename-to"))
 
@@ -951,20 +1233,26 @@ if args.contains("--snapshot") {
 }
 
 let screen = pickScreen(model.currentMonitor)
-let overview = renameMode ? nil : Overview(model: model, send: sendMode, area: screen.visibleFrame.size)
-let renamer = renameMode ? RenameView(model: model) : nil
-let view: NSView = overview ?? renamer!
+let picker = windowsMode ? WindowPicker(model: model, area: screen.visibleFrame.size) : nil
+let overview = renameMode || windowsMode ? nil : Overview(model: model, send: sendMode, area: screen.visibleFrame.size)
+let renamer = renameMode && !windowsMode ? RenameView(model: model) : nil
+let view: NSView = picker ?? overview ?? renamer!
 
 if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
     _ = NSApplication.shared
     overview?.snapshotBackground = true
     renamer?.snapshotBackground = true
-    for a in args where a.hasPrefix("type=") { overview?.insert(String(a.dropFirst(5))); renamer?.insert(String(a.dropFirst(5))) }
+    picker?.snapshotBackground = true
+    for a in args where a.hasPrefix("type=") { overview?.insert(String(a.dropFirst(5))); picker?.insert(String(a.dropFirst(5))); renamer?.insert(String(a.dropFirst(5))) }
     if args.contains("enter"), let r = renamer { r.message = r.problem().map { $0.isEmpty ? "(unchanged: would just close)" : $0 } ?? "(valid: would rename)"; print("rename check: \(r.message!)") }
     let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
     view.cacheDisplay(in: view.bounds, to: rep)
     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[i + 1]))
     print("snapshot \(Int(view.bounds.width))x\(Int(view.bounds.height)) cols=\(overview?.cols ?? 0) rowsPerCard=\(overview?.rowsPerCard ?? 0) screen=\(screen.localizedName) \(Int(screen.visibleFrame.width))x\(Int(screen.visibleFrame.height))")
+    if let pk = picker {
+        print("picker: current=\(model.current ?? "-") focused=\(model.focused.map { String($0.id) } ?? "-") local=\(pk.local.count) all=\(pk.all.count) shown=\(pk.shown.count) rows=\(pk.rows)")
+        for w in pk.shown.prefix(15) { print("  \(w.win.id)\t\(w.ws)\t\(w.win.app) — \(w.win.title.prefix(50))") }
+    }
     exit(0)
 }
 

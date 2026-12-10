@@ -13,7 +13,7 @@ cat > Workspaces.app/Contents/Info.plist <<PLIST
 <key>CFBundleIdentifier</key><string>com.vsenderov.workspaces</string>
 <key>CFBundleExecutable</key><string>Workspaces</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.5</string>
+<key>CFBundleShortVersionString</key><string>1.6</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
